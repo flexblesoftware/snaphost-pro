@@ -7,7 +7,8 @@ import {
   FileCode2,
   WrapText,
   Check,
-  FileWarning
+  FileWarning,
+  Zap
 } from 'lucide-react';
 
 function detectLanguage(path) {
@@ -92,6 +93,8 @@ export function CodeEditor({
   isSaving,
   isRebuilding,
   justSaved,
+  autoSaveEnabled,
+  onToggleAutoSave,
   onChange,
   onSave,
   onRevert,
@@ -135,6 +138,14 @@ export function CodeEditor({
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!isRebuilding) {
+        onRunRebuild();
+      }
+      return;
+    }
+
     if (e.key === 'Tab') {
       e.preventDefault();
       const target = e.currentTarget;
@@ -170,7 +181,7 @@ export function CodeEditor({
   return (
     <div className="flex h-full w-full flex-col bg-white dark:bg-obsidian-950 min-w-0 min-h-0">
       {/* Editor Top Bar */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-obsidian-900 px-3">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-obsidian-900 px-3 py-1.5">
         <div className="flex items-center gap-2 min-w-0">
           <FileCode2 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
           <span className="truncate font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
@@ -195,6 +206,20 @@ export function CodeEditor({
         <div className="flex items-center gap-1.5 shrink-0">
           {!isBinary && (
             <>
+              <button
+                type="button"
+                onClick={onToggleAutoSave}
+                title={autoSaveEnabled ? 'Auto-Save ON (Live HMR)' : 'Auto-Save OFF'}
+                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                  autoSaveEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                    : 'border-zinc-200 dark:border-white/10 bg-white dark:bg-obsidian-800 text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-obsidian-700'
+                }`}
+              >
+                <Zap className="h-3 w-3" />
+                <span className="hidden sm:inline">Auto</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setWordWrap((w) => !w)}
@@ -237,7 +262,7 @@ export function CodeEditor({
             type="button"
             onClick={onRunRebuild}
             disabled={isRebuilding}
-            title="Save All & Run / Rebuild Server"
+            title="Save All & Rebuild Server (Ctrl+Enter)"
             className="relative inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md bg-emerald-600 px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {isRebuilding ? (
@@ -245,7 +270,7 @@ export function CodeEditor({
             ) : (
               <Play className="h-3 w-3" />
             )}
-            <span>{isRebuilding ? 'Building...' : 'Run'}</span>
+            <span>{isRebuilding ? 'Building...' : 'Rebuild'}</span>
             {(isDirty || hasAnyDirtyFiles) && !isRebuilding && (
               <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-amber-400" />
             )}

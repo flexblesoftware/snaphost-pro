@@ -8,12 +8,14 @@ import {
   TerminalSquare
 } from 'lucide-react';
 import { BuildPipelineCard } from './BuildPipelineCard';
+import { buildPreviewUrl } from '../lib/webcontainer';
 
 export function FullScreenBrowser({
   isOpen,
   projectName,
   serverUrl,
   serverPort,
+  buildNonce = 0,
   stage,
   failedStage,
   elapsedMs,
@@ -29,6 +31,7 @@ export function FullScreenBrowser({
   const loadTimerRef = useRef(null);
 
   const isLive = stage === 'live' && Boolean(serverUrl);
+  const previewSrc = buildPreviewUrl(serverUrl, buildNonce, iframeKey);
 
   useEffect(() => {
     if (isOpen && isLive) {
@@ -39,7 +42,7 @@ export function FullScreenBrowser({
         clearTimeout(loadTimerRef.current);
       }
     };
-  }, [isOpen, isLive, serverUrl, iframeKey]);
+  }, [isOpen, isLive, serverUrl, buildNonce, iframeKey]);
 
   if (!isOpen) {
     return null;
@@ -143,8 +146,8 @@ export function FullScreenBrowser({
         {isLive ? (
           <>
             <iframe
-              key={`${serverUrl}-${iframeKey}`}
-              src={serverUrl}
+              key={`${serverUrl}-${buildNonce}-${iframeKey}`}
+              src={previewSrc}
               title="Live Localhost Preview"
               allow="cross-origin-isolated; clipboard-read; clipboard-write"
               onLoad={handleIframeLoad}

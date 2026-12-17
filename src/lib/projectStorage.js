@@ -182,6 +182,39 @@ export async function updateActiveFilePath(activeFilePath) {
   });
 }
 
+export async function deleteSavedFiles(pathsToDelete, activeFilePath) {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.get(ACTIVE_KEY);
+
+    req.onsuccess = () => {
+      const current = req.result;
+      if (!current || !current.files) {
+        resolve(false);
+        return;
+      }
+      const nextFiles = { ...current.files };
+      for (const path of pathsToDelete || []) {
+        delete nextFiles[path];
+      }
+      store.put(
+        {
+          ...current,
+          files: nextFiles,
+          activeFilePath: activeFilePath !== undefined ? activeFilePath : current.activeFilePath,
+          updatedAt: Date.now()
+        },
+        ACTIVE_KEY
+      );
+    };
+
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error || new Error('Failed to remove files from IndexedDB.'));
+  });
+}
+
 export async function clearActiveProject() {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {

@@ -12,6 +12,7 @@ import {
   RefreshCw
 } from 'lucide-react';
 import { BuildPipelineCard } from './BuildPipelineCard';
+import { buildPreviewUrl } from '../lib/webcontainer';
 
 const VIEWPORTS = [
   { key: 'desktop', label: 'Desktop (100%)', width: '100%', icon: Monitor },
@@ -23,6 +24,7 @@ export function LivePreview({
   projectName,
   serverUrl,
   serverPort,
+  buildNonce = 0,
   stage,
   failedStage,
   elapsedMs,
@@ -40,6 +42,7 @@ export function LivePreview({
 
   const isLive = stage === 'live' && Boolean(serverUrl);
   const activeViewport = VIEWPORTS.find((v) => v.key === viewport) || VIEWPORTS[0];
+  const previewSrc = buildPreviewUrl(serverUrl, buildNonce, iframeKey);
 
   useEffect(() => {
     if (isLive) {
@@ -50,7 +53,7 @@ export function LivePreview({
         clearTimeout(loadTimerRef.current);
       }
     };
-  }, [isLive, serverUrl, iframeKey]);
+  }, [isLive, serverUrl, buildNonce, iframeKey]);
 
   const statusColor =
     stage === 'live'
@@ -199,8 +202,8 @@ export function LivePreview({
             }`}
           >
             <iframe
-              key={`${serverUrl}-${iframeKey}`}
-              src={serverUrl}
+              key={`${serverUrl}-${buildNonce}-${iframeKey}`}
+              src={previewSrc}
               title="Live Localhost Preview"
               allow="cross-origin-isolated; clipboard-read; clipboard-write"
               onLoad={handleIframeLoad}

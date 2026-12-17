@@ -16,19 +16,23 @@ import {
   getWebContainer,
   getExistingWebContainer,
   killChildProcess,
+  clearViteCache,
   clearWorkspaceFiles,
   detectStartScript,
   readDirectoryTree,
   writeContainerFile,
+  deleteContainerFile,
   readContainerFile
 } from './lib/webcontainer';
 import {
   saveActiveProject,
   loadActiveProject,
   updateSavedFiles,
+  deleteSavedFiles,
   updateActiveFilePath,
   clearActiveProject
 } from './lib/projectStorage';
+import { buildFileSystemTree } from './lib/folderParser';
 
 const ANSI_ESCAPE_REGEX =
   // eslint-disable-next-line no-control-regex
@@ -87,6 +91,7 @@ export default function App() {
   // Server state (exact server-ready URL & port)
   const [serverUrl, setServerUrl] = useState(null);
   const [serverPort, setServerPort] = useState(null);
+  const [buildNonce, setBuildNonce] = useState(0);
   const [isFullScreenBrowserOpen, setIsFullScreenBrowserOpen] = useState(false);
 
   // Files & Editor state
@@ -98,6 +103,14 @@ export default function App() {
   const [isSavingFile, setIsSavingFile] = useState(false);
   const [justSavedFile, setJustSavedFile] = useState(null);
   const [isRefreshingTree, setIsRefreshingTree] = useState(false);
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem('snaphost-autosave');
+      return saved === 'false' ? false : true;
+    } catch {
+      return true;
+    }
+  });
 
   // Responsive Workspace Layout state
   const [isExplorerOpen, setIsExplorerOpen] = useState(true);
@@ -122,8 +135,18 @@ export default function App() {
   const isResizingTerminalRef = useRef(false);
   const packageJsonModifiedRef = useRef(false);
   const stageRef = useRef(stage);
+  const draftsRef = useRef(drafts);
+  const dirtyFilesRef = useRef(dirtyFiles);
+  const filesCacheRef = useRef(filesCache);
+  const selectedFileRef = useRef(selectedFile);
+  const projectRef = useRef(project);
 
   stageRef.current = stage;
+  draftsRef.current = drafts;
+  dirtyFilesRef.current = dirtyFiles;
+  filesCacheRef.current = filesCache;
+  selectedFileRef.current = selectedFile;
+  projectRef.current = project;
 
   const dismissToast = useCallback((id) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -296,48 +319,57 @@ export default function App() {
     [appendToLogRingBuffer]
   );
 
-  const runNpmInstall = useCallback(
-    async (wc, runId) => {
-      setStage('installing');
-      setProcessLabel('npm install');
-      terminalRef.current?.writeln(
-        '\x1b[36m[snaphost] Running npm install --no-audit --no-fund --loglevel=error...\x1b[0m'
-      );
-
+  const runContainerCommand = useCallback(
+    async (wc, runId, command, args, label) => {
+      setProcessLabel(label);
       const dims = terminalRef.current?.getDimensions() || { cols: 80, rows: 24 };
-      const installProcess = await wc.spawn(
-        'npm',
-        ['install', '--no-audit', '--no-fund', '--loglevel=error'],
-        {
-          env: { CI: 'false', FORCE_COLOR: '1' },
-          terminal: dims
-        }
-      );
+      const proc = await wc.spawn(command, args, {
+        env: { CI: 'false', FORCE_COLOR: '1' },
+        terminal: dims
+      });
 
       if (runId !== runIdRef.current) {
-        await killChildProcess(installProcess);
-        return false;
+        await killChildProcess(proc);
+        return { cancelled: true, exitCode: 0 };
       }
 
-      activeProcessRef.current = installProcess;
+      activeProcessRef.current = proc;
       try {
-        inputWriterRef.current = installProcess.input.getWriter();
+        inputWriterRef.current = proc.input.getWriter();
       } catch {
         inputWriterRef.current = null;
       }
 
-      pipeProcessOutput(installProcess, runId);
+      pipeProcessOutput(proc, runId);
 
-      const installCode = await installProcess.exit;
+      const exitCode = await proc.exit;
       releaseInputWriter();
-      if (activeProcessRef.current === installProcess) {
+      if (activeProcessRef.current === proc) {
         activeProcessRef.current = null;
       }
 
-      if (runId !== runIdRef.current) return false;
+      return { cancelled: runId !== runIdRef.current, exitCode };
+    },
+    [pipeProcessOutput, releaseInputWriter]
+  );
 
-      if (installCode !== 0) {
-        throw new Error(`npm install failed with exit code ${installCode}.`);
+  const runNpmInstall = useCallback(
+    async (wc, runId) => {
+      setStage('installing');
+      terminalRef.current?.writeln(
+        '\x1b[36m[snaphost] Running npm install --no-audit --no-fund --loglevel=error...\x1b[0m'
+      );
+
+      const { cancelled, exitCode } = await runContainerCommand(
+        wc,
+        runId,
+        'npm',
+        ['install', '--no-audit', '--no-fund', '--loglevel=error'],
+        'npm install'
+      );
+      if (cancelled) return false;
+      if (exitCode !== 0) {
+        throw new Error(`npm install failed with exit code ${exitCode}.`);
       }
 
       packageJsonModifiedRef.current = false;
@@ -349,12 +381,15 @@ export default function App() {
       }
       return true;
     },
-    [pipeProcessOutput, releaseInputWriter]
+    [runContainerCommand]
   );
 
   const launchDevServer = useCallback(
     async (wc, packageJson, runId, targetStage = 'starting') => {
-      const detected = detectStartScript(packageJson);
+      const isRebuildRun = targetStage === 'rebuilding';
+      const detected = await detectStartScript(packageJson, wc, {
+        forceRebuild: isRebuildRun
+      });
       if (!detected) {
         throw new Error(
           'No "dev", "start", or "preview" script was found in package.json.'
@@ -366,14 +401,32 @@ export default function App() {
       setErrorMessage('');
       setCrashLogs([]);
 
+      if (detected.needsBuildFirst) {
+        terminalRef.current?.writeln('\x1b[36m[snaphost] Running npm run build...\x1b[0m');
+        const { cancelled, exitCode } = await runContainerCommand(
+          wc,
+          runId,
+          'npm',
+          ['run', 'build'],
+          'npm run build'
+        );
+        if (cancelled) return;
+        if (exitCode !== 0) {
+          throw new Error(`npm run build failed with exit code ${exitCode}.`);
+        }
+      } else if (isRebuildRun && detected.isVite) {
+        await clearViteCache(wc);
+      }
+
       const cmdDisplay = detected.displayCommand;
       setProcessLabel(cmdDisplay);
-      terminalRef.current?.writeln(`\x1b[36m[snaphost] Starting dev server: ${cmdDisplay}\x1b[0m`);
+      terminalRef.current?.writeln(`\x1b[36m[snaphost] Starting server: ${cmdDisplay}\x1b[0m`);
 
       serverReadyCallbackRef.current = (port, url) => {
         if (runId !== runIdRef.current) return;
         setServerPort(port);
         setServerUrl(url);
+        setBuildNonce((n) => n + 1);
         setStage('live');
         setIsRebuilding(false);
         if (timerStartRef.current) {
@@ -441,7 +494,7 @@ export default function App() {
         }
       });
     },
-    [pipeProcessOutput, releaseInputWriter]
+    [pipeProcessOutput, releaseInputWriter, runContainerCommand]
   );
 
   const startProjectRuntime = useCallback(
@@ -580,22 +633,56 @@ export default function App() {
     [pushToast, startProjectRuntime]
   );
 
+  const syncProjectSnapshot = useCallback((updatedEntriesMap, deletedPaths = []) => {
+    setProject((prev) => {
+      if (!prev) return prev;
+      const nextFilesMap = { ...prev.filesMap, ...(updatedEntriesMap || {}) };
+      for (const path of deletedPaths) {
+        delete nextFilesMap[path];
+      }
+      let nextPkg = prev.packageJson;
+      const pkgEntry = nextFilesMap['package.json'];
+      if (pkgEntry && !pkgEntry.isBinary) {
+        try {
+          nextPkg = JSON.parse(pkgEntry.content);
+        } catch {
+          // Keep previous parsed packageJson if temporarily invalid
+        }
+      }
+      return {
+        ...prev,
+        packageJson: nextPkg,
+        filesMap: nextFilesMap,
+        fileTree: buildFileSystemTree(nextFilesMap),
+        totalCount: Object.keys(nextFilesMap).length
+      };
+    });
+  }, []);
+
   const flushUnsavedDrafts = useCallback(
-    async (wc) => {
-      const dirtyPaths = Array.from(dirtyFiles);
-      if (dirtyPaths.length === 0) return false;
+    async (wc, options = {}) => {
+      const { quiet = false } = options;
+      const dirtyPaths = Array.from(dirtyFilesRef.current);
+      if (dirtyPaths.length === 0) {
+        return { touchedPackageJson: false, syncedCount: 0 };
+      }
 
       let touchedPackageJson = false;
       const updatedCache = {};
       const persistedUpdates = {};
+      const currentCache = filesCacheRef.current;
+      const currentDrafts = draftsRef.current;
+      const currentSelected = selectedFileRef.current;
 
       for (const filePath of dirtyPaths) {
-        const entry = filesCache[filePath];
+        const entry = currentCache[filePath];
         if (entry?.isBinary) continue;
-        const nextContent = drafts[filePath];
+        const nextContent = currentDrafts[filePath];
         if (typeof nextContent !== 'string') continue;
 
-        await writeContainerFile(wc, filePath, nextContent);
+        if (wc) {
+          await writeContainerFile(wc, filePath, nextContent);
+        }
         persistedUpdates[filePath] = nextContent;
         updatedCache[filePath] = {
           path: filePath,
@@ -609,35 +696,60 @@ export default function App() {
         }
       }
 
-      if (Object.keys(persistedUpdates).length > 0) {
-        updateSavedFiles(persistedUpdates, selectedFile).catch(() => {
+      const syncedPaths = Object.keys(updatedCache);
+      if (syncedPaths.length > 0) {
+        updateSavedFiles(persistedUpdates, currentSelected).catch(() => {
           // Non-fatal IndexedDB sync error
         });
+        setFilesCache((prev) => ({ ...prev, ...updatedCache }));
+        syncProjectSnapshot(updatedCache);
       }
 
-      if (Object.keys(updatedCache).length > 0) {
-        setFilesCache((prev) => ({ ...prev, ...updatedCache }));
-      }
-      setDrafts({});
-      setDirtyFiles(new Set());
-      if (selectedFile && updatedCache[selectedFile]) {
-        setJustSavedFile(selectedFile);
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const p of syncedPaths) {
+          delete next[p];
+        }
+        return next;
+      });
+      setDirtyFiles((prev) => {
+        const next = new Set(prev);
+        for (const p of syncedPaths) {
+          next.delete(p);
+        }
+        return next;
+      });
+
+      if (currentSelected && updatedCache[currentSelected]) {
+        setJustSavedFile(currentSelected);
         setTimeout(() => {
-          setJustSavedFile((curr) => (curr === selectedFile ? null : curr));
+          setJustSavedFile((curr) => (curr === currentSelected ? null : curr));
         }, 1800);
       }
 
-      return touchedPackageJson;
+      if (!quiet && syncedPaths.length > 0) {
+        terminalRef.current?.writeln(
+          `\x1b[36m[snaphost] Synced ${syncedPaths.length} modified file(s): ${syncedPaths.join(', ')}\x1b[0m`
+        );
+      }
+
+      return { touchedPackageJson, syncedCount: syncedPaths.length };
     },
-    [dirtyFiles, drafts, filesCache, selectedFile]
+    [syncProjectSnapshot]
   );
 
   const handleRunRebuild = useCallback(async () => {
-    const wc = getExistingWebContainer();
-    if (!wc || !project) return;
+    const currentProject = projectRef.current;
+    if (!currentProject) return;
 
-    if (failedStage === 'booting') {
-      await startProjectRuntime(project, { initialFilePath: selectedFile });
+    const wc = getExistingWebContainer();
+    if (!wc || failedStage === 'booting') {
+      const { syncedCount } = await flushUnsavedDrafts(null, { quiet: true });
+      const latestProject = projectRef.current || currentProject;
+      if (syncedCount > 0) {
+        pushToast(`Saved ${syncedCount} file(s). Booting runtime...`, 'info', 3000);
+      }
+      await startProjectRuntime(latestProject, { initialFilePath: selectedFileRef.current });
       return;
     }
 
@@ -651,7 +763,7 @@ export default function App() {
     let currentStep = 'starting';
 
     try {
-      await flushUnsavedDrafts(wc);
+      const { syncedCount } = await flushUnsavedDrafts(wc);
       await killActiveProcess();
 
       if (runId !== runIdRef.current) return;
@@ -662,7 +774,7 @@ export default function App() {
       timerStartRef.current = Date.now();
       setElapsedMs(0);
 
-      terminalRef.current?.writeln('\r\n\x1b[33m[snaphost] Rebuilding & restarting dev server...\x1b[0m');
+      terminalRef.current?.writeln('\r\n\x1b[33m[snaphost] Rebuilding & restarting server...\x1b[0m');
 
       if (packageJsonModifiedRef.current || failedStage === 'installing') {
         currentStep = 'installing';
@@ -670,7 +782,7 @@ export default function App() {
         if (!installed || runId !== runIdRef.current) return;
       }
 
-      let latestPkg = project.packageJson;
+      let latestPkg = (projectRef.current || currentProject).packageJson;
       try {
         const rawPkg = await readContainerFile(wc, 'package.json');
         latestPkg = JSON.parse(rawPkg);
@@ -680,6 +792,9 @@ export default function App() {
 
       currentStep = 'starting';
       await launchDevServer(wc, latestPkg, runId, 'rebuilding');
+      if (syncedCount > 0) {
+        pushToast(`Synced ${syncedCount} edited file(s) & rebuilding server.`, 'success', 3000);
+      }
     } catch (err) {
       if (runId !== runIdRef.current) return;
       const msg = err instanceof Error ? err.message : 'Failed to rebuild project.';
@@ -697,10 +812,8 @@ export default function App() {
     flushUnsavedDrafts,
     killActiveProcess,
     launchDevServer,
-    project,
     pushToast,
     runNpmInstall,
-    selectedFile,
     startProjectRuntime
   ]);
 
@@ -808,53 +921,186 @@ export default function App() {
   );
 
   const handleSaveFile = useCallback(async () => {
-    if (!selectedFile) return;
-    const wc = getExistingWebContainer();
-    if (!wc) return;
+    const fileToSave = selectedFileRef.current;
+    if (!fileToSave) return;
 
-    const entry = filesCache[selectedFile];
+    const entry = filesCacheRef.current[fileToSave];
     if (entry?.isBinary) return;
 
-    const nextContent = drafts[selectedFile] ?? entry?.content ?? '';
+    const nextContent = draftsRef.current[fileToSave] ?? entry?.content ?? '';
+    const wc = getExistingWebContainer();
     setIsSavingFile(true);
     try {
-      await writeContainerFile(wc, selectedFile, nextContent);
-      await updateSavedFiles({ [selectedFile]: nextContent }, selectedFile);
+      if (wc) {
+        await writeContainerFile(wc, fileToSave, nextContent);
+      }
+      await updateSavedFiles({ [fileToSave]: nextContent }, fileToSave);
 
-      if (selectedFile === 'package.json') {
+      if (fileToSave === 'package.json') {
         packageJsonModifiedRef.current = true;
       }
+      const nextEntry = {
+        path: fileToSave,
+        content: nextContent,
+        isBinary: false,
+        size: nextContent.length
+      };
       setFilesCache((prev) => ({
         ...prev,
-        [selectedFile]: {
-          path: selectedFile,
-          content: nextContent,
-          isBinary: false,
-          size: nextContent.length
-        }
+        [fileToSave]: nextEntry
       }));
+      syncProjectSnapshot({ [fileToSave]: nextEntry });
       setDrafts((prev) => {
         const copy = { ...prev };
-        delete copy[selectedFile];
+        delete copy[fileToSave];
         return copy;
       });
       setDirtyFiles((prev) => {
         const next = new Set(prev);
-        next.delete(selectedFile);
+        next.delete(fileToSave);
         return next;
       });
-      setJustSavedFile(selectedFile);
+      setJustSavedFile(fileToSave);
       setTimeout(() => {
-        setJustSavedFile((curr) => (curr === selectedFile ? null : curr));
+        setJustSavedFile((curr) => (curr === fileToSave ? null : curr));
       }, 1800);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to write file.';
-      pushToast(`Save error (${selectedFile}): ${msg}`, 'error');
-      terminalRef.current?.writeln(`\x1b[31m[snaphost] Save error (${selectedFile}): ${msg}\x1b[0m`);
+      pushToast(`Save error (${fileToSave}): ${msg}`, 'error');
+      terminalRef.current?.writeln(`\x1b[31m[snaphost] Save error (${fileToSave}): ${msg}\x1b[0m`);
     } finally {
       setIsSavingFile(false);
     }
-  }, [drafts, filesCache, pushToast, selectedFile]);
+  }, [pushToast, syncProjectSnapshot]);
+
+  const handleToggleAutoSave = useCallback(() => {
+    setAutoSaveEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('snaphost-autosave', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Auto-save dirty files to WebContainer & IndexedDB for instant live HMR
+  useEffect(() => {
+    if (!autoSaveEnabled || dirtyFiles.size === 0 || stage !== 'live' || isSavingFile || isRebuilding) {
+      return undefined;
+    }
+    const wc = getExistingWebContainer();
+    if (!wc) return undefined;
+
+    const timer = setTimeout(() => {
+      flushUnsavedDrafts(wc, { quiet: true }).catch(() => {
+        // User can still manually save or rebuild if auto-save fails
+      });
+    }, 750);
+
+    return () => clearTimeout(timer);
+  }, [autoSaveEnabled, dirtyFiles, flushUnsavedDrafts, isRebuilding, isSavingFile, stage]);
+
+  const handleCreateFile = useCallback(
+    async (rawPath) => {
+      const cleaned = rawPath
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^(\.\/)+/, '')
+        .replace(/^\/+/, '')
+        .replace(/\/+$/, '');
+      if (!cleaned || cleaned.includes('..') || cleaned.startsWith('node_modules/') || cleaned.startsWith('.git/')) {
+        pushToast('Invalid file path.', 'error');
+        return false;
+      }
+      if (filesCacheRef.current[cleaned]) {
+        pushToast(`File '${cleaned}' already exists.`, 'error');
+        return false;
+      }
+
+      const wc = getExistingWebContainer();
+      const starterContent = '';
+      try {
+        if (wc) {
+          await writeContainerFile(wc, cleaned, starterContent);
+          const tree = await readDirectoryTree(wc);
+          setFileTreeNodes(tree);
+        }
+        await updateSavedFiles({ [cleaned]: starterContent }, cleaned);
+        const nextEntry = {
+          path: cleaned,
+          content: starterContent,
+          isBinary: false,
+          size: 0
+        };
+        setFilesCache((prev) => ({ ...prev, [cleaned]: nextEntry }));
+        syncProjectSnapshot({ [cleaned]: nextEntry });
+        setSelectedFile(cleaned);
+        setMobileTab('code');
+        pushToast(`Created ${cleaned}`, 'success', 2500);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to create file.';
+        pushToast(msg, 'error');
+        return false;
+      }
+    },
+    [pushToast, syncProjectSnapshot]
+  );
+
+  const handleDeleteFile = useCallback(
+    async (targetPath) => {
+      if (!targetPath || targetPath === 'package.json') {
+        pushToast('package.json cannot be deleted.', 'error');
+        return;
+      }
+      const wc = getExistingWebContainer();
+      try {
+        if (wc) {
+          await deleteContainerFile(wc, targetPath);
+          const tree = await readDirectoryTree(wc);
+          setFileTreeNodes(tree);
+        }
+        const affectedPaths = Object.keys(filesCacheRef.current).filter(
+          (p) => p === targetPath || p.startsWith(`${targetPath}/`)
+        );
+        const pathsToRemove = affectedPaths.length > 0 ? affectedPaths : [targetPath];
+
+        setFilesCache((prev) => {
+          const next = { ...prev };
+          for (const p of pathsToRemove) delete next[p];
+          return next;
+        });
+        setDrafts((prev) => {
+          const next = { ...prev };
+          for (const p of pathsToRemove) delete next[p];
+          return next;
+        });
+        setDirtyFiles((prev) => {
+          const next = new Set(prev);
+          for (const p of pathsToRemove) next.delete(p);
+          return next;
+        });
+
+        let nextSelected = selectedFileRef.current;
+        if (nextSelected && pathsToRemove.includes(nextSelected)) {
+          const remaining = { ...filesCacheRef.current };
+          for (const p of pathsToRemove) delete remaining[p];
+          nextSelected = pickInitialFile(remaining);
+          setSelectedFile(nextSelected);
+        }
+
+        await deleteSavedFiles(pathsToRemove, nextSelected);
+        syncProjectSnapshot({}, pathsToRemove);
+        pushToast(`Deleted ${targetPath}`, 'info', 2500);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to delete file.';
+        pushToast(msg, 'error');
+      }
+    },
+    [pushToast, syncProjectSnapshot]
+  );
 
   const handleRevertFile = useCallback(() => {
     if (!selectedFile) return;
@@ -1033,6 +1279,8 @@ export default function App() {
               dirtyFiles={dirtyFiles}
               onSelectFile={handleSelectFile}
               onRefreshTree={handleRefreshTree}
+              onCreateFile={handleCreateFile}
+              onDeleteFile={handleDeleteFile}
               isRefreshing={isRefreshingTree}
               onCloseDrawer={() => setIsExplorerOpen(false)}
             />
@@ -1072,6 +1320,8 @@ export default function App() {
                   isSaving={isSavingFile}
                   isRebuilding={isRebuilding}
                   justSaved={justSavedFile === selectedFile}
+                  autoSaveEnabled={autoSaveEnabled}
+                  onToggleAutoSave={handleToggleAutoSave}
                   onChange={handleCodeChange}
                   onSave={handleSaveFile}
                   onRevert={handleRevertFile}
@@ -1111,6 +1361,7 @@ export default function App() {
                     projectName={project.projectName}
                     serverUrl={serverUrl}
                     serverPort={serverPort}
+                    buildNonce={buildNonce}
                     stage={stage}
                     failedStage={failedStage}
                     elapsedMs={elapsedMs}
@@ -1167,6 +1418,7 @@ export default function App() {
         projectName={project?.projectName}
         serverUrl={serverUrl}
         serverPort={serverPort}
+        buildNonce={buildNonce}
         stage={stage}
         failedStage={failedStage}
         elapsedMs={elapsedMs}

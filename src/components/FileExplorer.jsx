@@ -11,6 +11,8 @@ import {
   File as FileIcon,
   Search,
   RefreshCw,
+  FilePlus2,
+  Trash2,
   X
 } from 'lucide-react';
 
@@ -79,46 +81,52 @@ function TreeNode({
   expandedDirs,
   onToggleDir,
   onSelectFile,
+  onDeleteFile,
   forceExpand
 }) {
   const isDir = node.type === 'directory';
   const isExpanded = forceExpand || expandedDirs.has(node.path);
   const isSelected = !isDir && selectedFile === node.path;
   const isDirty = !isDir && dirtyFiles.has(node.path);
+  const canDelete = !isDir && node.path !== 'package.json' && typeof onDeleteFile === 'function';
 
   return (
     <div>
-      <button
-        type="button"
-        onClick={() => (isDir ? onToggleDir(node.path) : onSelectFile(node.path))}
+      <div
         style={{ paddingLeft: `${depth * 12 + 10}px` }}
-        className={`group flex w-full items-center gap-1.5 py-1.5 pr-2.5 text-left text-xs transition-colors min-w-0 ${
+        className={`group flex w-full items-center gap-1.5 pr-2 text-left text-xs transition-colors min-w-0 ${
           isSelected
             ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-medium'
             : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-200/60 dark:hover:bg-white/5'
         }`}
       >
-        {isDir ? (
-          <>
-            {isExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
-            )}
-            {isExpanded ? (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-            ) : (
-              <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-            )}
-          </>
-        ) : (
-          <>
-            <span className="w-3.5 shrink-0" />
-            {getFileIcon(node.name)}
-          </>
-        )}
+        <button
+          type="button"
+          onClick={() => (isDir ? onToggleDir(node.path) : onSelectFile(node.path))}
+          className="flex flex-1 items-center gap-1.5 py-1.5 text-left min-w-0"
+        >
+          {isDir ? (
+            <>
+              {isExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
+              )}
+              {isExpanded ? (
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+              ) : (
+                <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+              )}
+            </>
+          ) : (
+            <>
+              <span className="w-3.5 shrink-0" />
+              {getFileIcon(node.name)}
+            </>
+          )}
 
-        <span className="truncate flex-1 min-w-0 font-mono text-[12px]">{node.name}</span>
+          <span className="truncate flex-1 min-w-0 font-mono text-[12px]">{node.name}</span>
+        </button>
 
         {isDirty && (
           <span
@@ -126,7 +134,23 @@ function TreeNode({
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
           />
         )}
-      </button>
+
+        {canDelete && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteFile(node.path);
+            }}
+            title={`Delete ${node.name}`}
+            className={`${
+              isSelected ? 'inline-flex' : 'hidden group-hover:inline-flex'
+            } h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-rose-500/15 hover:text-rose-500 transition-colors`}
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        )}
+      </div>
 
       {isDir && isExpanded && node.children && node.children.length > 0 && (
         <div>
@@ -140,6 +164,7 @@ function TreeNode({
               expandedDirs={expandedDirs}
               onToggleDir={onToggleDir}
               onSelectFile={onSelectFile}
+              onDeleteFile={onDeleteFile}
               forceExpand={forceExpand}
             />
           ))}
@@ -156,13 +181,27 @@ export function FileExplorer({
   dirtyFiles,
   onSelectFile,
   onRefreshTree,
+  onCreateFile,
+  onDeleteFile,
   isRefreshing,
   onCloseDrawer
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedDirs, setExpandedDirs] = useState(() => new Set(['src', 'public']));
+  const [isCreating, setIsCreating] = useState(false);
+  const [newFilePath, setNewFilePath] = useState('');
 
   const filteredTree = useMemo(() => filterTree(tree, searchQuery.trim()), [tree, searchQuery]);
+
+  const handleCreateSubmit = async (e) => {
+    e.preventDefault();
+    if (!newFilePath.trim() || !onCreateFile) return;
+    const ok = await onCreateFile(newFilePath);
+    if (ok) {
+      setNewFilePath('');
+      setIsCreating(false);
+    }
+  };
 
   const toggleDir = (dirPath) => {
     setExpandedDirs((prev) => {
@@ -192,6 +231,17 @@ export function FileExplorer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {onCreateFile && (
+            <button
+              type="button"
+              onClick={() => setIsCreating((c) => !c)}
+              title="New File"
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-white/10 hover:text-indigo-500 transition"
+            >
+              <FilePlus2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onRefreshTree}
@@ -214,6 +264,35 @@ export function FileExplorer({
           )}
         </div>
       </div>
+
+      {/* New File Inline Input */}
+      {isCreating && (
+        <form
+          onSubmit={handleCreateSubmit}
+          className="shrink-0 border-b border-slate-200 dark:border-white/10 bg-indigo-500/5 p-2 flex items-center gap-1.5"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={newFilePath}
+            onChange={(e) => setNewFilePath(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setIsCreating(false);
+                setNewFilePath('');
+              }
+            }}
+            placeholder="e.g. src/About.jsx"
+            className="flex-1 min-w-0 rounded-md border border-indigo-500/40 bg-white dark:bg-obsidian-850 px-2 py-1 font-mono text-[11px] text-slate-800 dark:text-zinc-200 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
+          >
+            Add
+          </button>
+        </form>
+      )}
 
       {/* Filter Input */}
       <div className="shrink-0 border-b border-slate-200 dark:border-white/10 p-2">
@@ -255,6 +334,7 @@ export function FileExplorer({
               expandedDirs={expandedDirs}
               onToggleDir={toggleDir}
               onSelectFile={onSelectFile}
+              onDeleteFile={onDeleteFile}
               forceExpand={Boolean(searchQuery.trim())}
             />
           ))

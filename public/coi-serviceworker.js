@@ -9,6 +9,11 @@ if (typeof window === 'undefined') {
       return;
     }
 
+    const requestUrl = new URL(request.url);
+    if (requestUrl.origin !== self.location.origin) {
+      return;
+    }
+
     event.respondWith(
       fetch(request)
         .then((response) => {
